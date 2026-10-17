@@ -19,6 +19,7 @@ final class TilingManager {
     private var placed: [AXWindow: CGRect] = [:]
     private var observedWindows: Set<AXWindow> = []
     private var floatingFrames: [AXWindow: CGRect] = [:]
+    private var originalFrames: [AXWindow: CGRect] = [:]
     private var draggedWindows: Set<AXWindow> = []
     private var suppressFollowUntil = Date.distantPast
     private var swipeDisplay: Display?
@@ -80,7 +81,7 @@ final class TilingManager {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
         }
         observers = [:]
-        releaseParkedWindows()
+        restoreWindows()
         mover.restoreEnhancedUI()
         displays = []
         offline = []
@@ -90,6 +91,7 @@ final class TilingManager {
         placed = [:]
         observedWindows = []
         floatingFrames = [:]
+        originalFrames = [:]
         draggedWindows = []
         swipeDisplay = nil
     }
@@ -310,6 +312,7 @@ final class TilingManager {
                 if window.isTileable, !app.isHidden, let frame = window.frame,
                    let display = display(containing: CGPoint(x: frame.midX, y: frame.midY)) {
                     observeWindow(window)
+                    originalFrames[window] = frame
                     found[display.id, default: []].append((window, frame))
                 } else if window.isMinimized || window.isFullScreen || app.isHidden {
                     observeWindow(window)
@@ -425,6 +428,7 @@ final class TilingManager {
         placed[window] = placed.removeValue(forKey: sibling)
         parked[window] = parked.removeValue(forKey: sibling)
         floatingFrames[window] = floatingFrames.removeValue(forKey: sibling)
+        originalFrames[window] = originalFrames.removeValue(forKey: sibling)
         draggedWindows.remove(sibling)
         layout(display)
         return true
@@ -434,6 +438,7 @@ final class TilingManager {
         guard let display = target ?? window.frame.flatMap({ display(containing: CGPoint(x: $0.midX, y: $0.midY)) }) ?? displays.first
         else { return }
         let width = width ?? dormantWidths.removeValue(forKey: window) ?? Self.newWindowWidth
+        if originalFrames[window] == nil { originalFrames[window] = window.frame }
         let workspace = display.active
         let index = insertionIndex(for: window, in: workspace)
         workspace.columns.insert(Column(window, width: width), at: index)
@@ -472,6 +477,7 @@ final class TilingManager {
         parked.removeValue(forKey: window)
         placed.removeValue(forKey: window)
         floatingFrames.removeValue(forKey: window)
+        originalFrames.removeValue(forKey: window)
     }
 
     private func makeDormant(_ window: AXWindow) {
@@ -1113,13 +1119,21 @@ final class TilingManager {
         parked[window] = rect
     }
 
-    private func releaseParkedWindows() {
+    // Tiled windows go back to their frame from before Glide arranged them; anything else left off screen is cascaded back on.
+    private func restoreWindows() {
         var offset: CGFloat = 0
+        let screens = displays.map(\.frame)
         for display in displays {
             let viewport = viewport(of: display)
             for workspace in display.workspaces {
-                for window in workspace.allWindows where parked[window] != nil {
+                for window in workspace.allWindows {
                     mover.drain(window)
+                    if workspace.columnIndex(of: window) != nil, let original = originalFrames[window],
+                       screens.contains(where: { $0.intersects(original.insetBy(dx: 40, dy: 40)) }) {
+                        window.setFrame(original, current: window.frame)
+                        continue
+                    }
+                    guard parked[window] != nil else { continue }
                     if let frame = floatingFrames[window] {
                         window.setFrame(frame, current: nil)
                         continue
