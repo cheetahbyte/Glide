@@ -25,7 +25,7 @@ enum SettingsPane: CaseIterable {
 
     var view: AnyView {
         switch self {
-        case .general: AnyView(GeneralSettings().frame(width: 560, height: 220))
+        case .general: AnyView(GeneralSettings().frame(width: 560, height: 300))
         case .layout: AnyView(LayoutSettings().frame(width: 560, height: 480))
         case .shortcuts: AnyView(ShortcutSettings().frame(width: 560, height: 480))
         case .trackpad: AnyView(TrackpadSettings().frame(width: 560, height: 420))
@@ -36,12 +36,13 @@ enum SettingsPane: CaseIterable {
 struct GeneralSettings: View {
     @ObservedObject var prefs = Preferences.shared
     @State private var trusted = SystemSetup.isAccessibilityTrusted
+    @State private var canRecord = SystemSetup.isScreenRecordingAllowed
 
     private let poll = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
         Form {
-            Section("Permissions") {
+            Section {
                 LabeledContent("Accessibility") {
                     if trusted {
                         Label("Allowed", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
@@ -49,6 +50,22 @@ struct GeneralSettings: View {
                         AccessibilityButton()
                     }
                 }
+                LabeledContent("Screen Recording") {
+                    if canRecord {
+                        Label("Allowed", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                    } else {
+                        Button("Open Screen Recording Settings…") {
+                            SystemSetup.requestScreenRecording()
+                            SystemSetup.openScreenRecordingSettings()
+                        }
+                    }
+                }
+            } header: {
+                Text("Permissions")
+            } footer: {
+                Text("Screen Recording is optional. Glide Control uses it to show window previews; without it, windows show as app icons.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Workspaces") {
@@ -58,8 +75,13 @@ struct GeneralSettings: View {
             }
         }
         .formStyle(.grouped)
-        .onAppear { trusted = SystemSetup.isAccessibilityTrusted }
-        .onReceive(poll) { _ in trusted = SystemSetup.isAccessibilityTrusted }
+        .onAppear(perform: refresh)
+        .onReceive(poll) { _ in refresh() }
+    }
+
+    private func refresh() {
+        trusted = SystemSetup.isAccessibilityTrusted
+        canRecord = SystemSetup.isScreenRecordingAllowed
     }
 }
 
@@ -108,6 +130,7 @@ struct ShortcutSettings: View {
 struct TrackpadSettings: View {
     @ObservedObject var prefs = Preferences.shared
     @State private var swipeConflict: SystemSetup.SwipeConflict?
+    @State private var verticalSwipeConflict = false
 
     private let poll = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
@@ -115,14 +138,21 @@ struct TrackpadSettings: View {
         Form {
             Section("Trackpad") {
                 Toggle("Slide the row with a swipe", isOn: $prefs.swipeEnabled)
+                Toggle("Open Glide Control with a swipe down", isOn: $prefs.glideControlEnabled)
                 Picker("Fingers", selection: $prefs.swipeFingers) {
                     Text("Three fingers").tag(3)
                     Text("Four fingers").tag(4)
                 }
-                .disabled(!prefs.swipeEnabled)
+                .disabled(!prefs.swipeEnabled && !prefs.glideControlEnabled)
                 if prefs.swipeEnabled, let swipeConflict {
                     SwipeConflictNote(conflict: swipeConflict, fingers: prefs.swipeFingers)
                 }
+                if prefs.glideControlEnabled, verticalSwipeConflict {
+                    VerticalSwipeConflictNote(fingers: prefs.swipeFingers)
+                }
+                Text("Glide Control shows every workspace as a lane. Scroll sideways in a lane to see more, scroll up and down when there are more lanes than fit, drag windows to reorder them or move them to another workspace, click one to go to it, and swipe down again, swipe up, or press Esc to close.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Mouse") {
@@ -140,6 +170,7 @@ struct TrackpadSettings: View {
 
     private func refresh() {
         swipeConflict = SystemSetup.horizontalSwipeConflict(fingers: prefs.swipeFingers)
+        verticalSwipeConflict = SystemSetup.verticalSwipeConflict(fingers: prefs.swipeFingers)
     }
 }
 
@@ -209,6 +240,21 @@ struct SwipeConflictNote: View {
             return "If swiping goes back a page instead of sliding the row, open Trackpad › More Gestures and set “Swipe between pages” to “Scroll left or right with two fingers”, or pick the other finger count here."
         case .fullScreenApps:
             return "If swiping switches desktops instead of sliding the row, open Trackpad › More Gestures and change “Swipe between full-screen applications”, or pick the other finger count here."
+        }
+    }
+}
+
+struct VerticalSwipeConflictNote: View {
+    let fingers: Int
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("macOS also uses a \(fingers == 3 ? "three" : "four")-finger swipe down for App Exposé and swipe up for Mission Control.", systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            Text("If App Exposé or Mission Control opens on top of Glide Control, open Trackpad › More Gestures and turn off “Mission Control” and “App Exposé”, or pick the other finger count here.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Button("Open Trackpad Settings…") { SystemSetup.openTrackpadSettings() }
         }
     }
 }

@@ -62,6 +62,10 @@ final class Preferences: ObservableObject {
         didSet { defaults.set(scrollEnabled, forKey: Key.scrollEnabled) }
     }
 
+    @Published var glideControlEnabled: Bool {
+        didSet { defaults.set(glideControlEnabled, forKey: Key.glideControlEnabled) }
+    }
+
     @Published var workspaceCount: Int {
         didSet { defaults.set(workspaceCount, forKey: Key.workspaceCount) }
     }
@@ -80,6 +84,7 @@ final class Preferences: ObservableObject {
         static let swipeFingers = "swipeFingers"
         static let swipeEnabled = "swipeEnabled"
         static let scrollEnabled = "scrollEnabled"
+        static let glideControlEnabled = "glideControlEnabled"
         static let workspaceCount = "workspaceCount"
         static let onboarding = "hasCompletedOnboarding"
         static let appOrder = "appOrder"
@@ -92,6 +97,7 @@ final class Preferences: ObservableObject {
             Key.swipeFingers: 3,
             Key.swipeEnabled: true,
             Key.scrollEnabled: true,
+            Key.glideControlEnabled: true,
             Key.workspaceCount: 4,
             Key.onboarding: false,
         ])
@@ -100,6 +106,7 @@ final class Preferences: ObservableObject {
         swipeFingers = defaults.integer(forKey: Key.swipeFingers) == 4 ? 4 : 3
         swipeEnabled = defaults.bool(forKey: Key.swipeEnabled)
         scrollEnabled = defaults.bool(forKey: Key.scrollEnabled)
+        glideControlEnabled = defaults.bool(forKey: Key.glideControlEnabled)
         workspaceCount = min(max(defaults.integer(forKey: Key.workspaceCount), 1), Self.maxWorkspaces)
         hasCompletedOnboarding = defaults.bool(forKey: Key.onboarding)
         appOrder = defaults.stringArray(forKey: Key.appOrder) ?? []

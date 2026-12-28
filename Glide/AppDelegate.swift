@@ -15,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private let updater = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
     #endif
     private lazy var hotKeys = HotKeys { [weak self] command in self?.manager.perform(command) }
+    private lazy var glideControl = GlideControl(manager: manager)
     private var statusItem: NSStatusItem?
     private var settingsWindow: NSWindow?
     private var setupWindow: NSWindow?
@@ -33,6 +34,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         swipe.onBegan = { [weak self] in self?.manager.swipeBegan() }
         swipe.onMoved = { [weak self] delta in self?.manager.swipeMoved(by: delta) }
         swipe.onEnded = { [weak self] in self?.manager.swipeEnded() }
+        swipe.onVertical = { [weak self] direction in
+            switch direction {
+            case .down: self?.glideControl.toggle()
+            case .up: self?.glideControl.close()
+            }
+        }
         scroll.onBegan = { [weak self] in self?.manager.swipeBegan() }
         scroll.onMoved = { [weak self] points in self?.manager.scrollMoved(by: points) }
         scroll.onEnded = { [weak self] in self?.manager.swipeEnded() }
@@ -77,6 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     private func stopEngine() {
+        glideControl.close()
         hotKeys.unregisterAll()
         swipe.stop()
         scroll.stop()
@@ -85,7 +93,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     private func updateSwipe() {
         swipe.fingers = prefs.swipeFingers
-        if prefs.swipeEnabled && manager.isRunning {
+        swipe.horizontal = prefs.swipeEnabled
+        swipe.vertical = prefs.glideControlEnabled
+        if (prefs.swipeEnabled || prefs.glideControlEnabled) && manager.isRunning {
             if !swipe.start() { NSLog("Glide: could not create the trackpad event tap") }
         } else {
             swipe.stop()

@@ -8,6 +8,7 @@ final class TilingManager {
 
     private let prefs = Preferences.shared
     private let mover = WindowMover.shared
+    private let proxies = WindowProxies()
     private(set) var isRunning = false
     private var displays: [Display] = []
     private var offline: [(display: Display, since: TimeInterval)] = []
@@ -28,10 +29,13 @@ final class TilingManager {
     private var swipeVelocity: CGFloat = 0
     private var lastSwipeTime: TimeInterval = 0
     private var swipeCanRevealDesktop = false
+    private var swipeRaw: CGFloat = 0
     private var lastHapticTime: TimeInterval = 0
-    private var settleTimer: Timer?
+    private var settleClock: FrameClock?
     private var isSettlingSwipe = false
+    private var settleVelocity: CGFloat = 0
     private var offsets: [AXWindow: CGFloat] = [:]
+    private var offsetVelocities: [AXWindow: CGFloat] = [:]
     private var appliedAppOrder: [String] = []
     private var reconcileTimer: Timer?
     private var dragTimer: Timer?
@@ -73,6 +77,7 @@ final class TilingManager {
         reconcileTimer?.invalidate()
         dragTimer?.invalidate()
         cancelSettle()
+        proxies.releaseAll(after: 0)
         reconcileTimer = nil
         dragTimer = nil
         for (center, token) in notificationTokens { center.removeObserver(token) }
@@ -740,6 +745,94 @@ final class TilingManager {
         display.active.focused?.focus()
     }
 
+    struct Overview {
+        struct Lane {
+            let windows: [AXWindow]
+            let widths: [CGFloat]
+            let scroll: CGFloat
+        }
+
+        let displayID: CGDirectDisplayID
+        let displayFrame: CGRect
+        let viewport: CGRect
+        let gap: CGFloat
+        let lanes: [Lane]
+        let activeIndex: Int
+        let frames: [AXWindow: CGRect]
+        let pinned: Set<AXWindow>
+    }
+
+    func overview(of displayID: CGDirectDisplayID? = nil) -> Overview? {
+        guard isRunning,
+              let display = displayID.map({ id in displays.first { $0.id == id } }) ?? displayUnderMouse() else { return nil }
+        let viewport = viewport(of: display)
+        var frames: [AXWindow: CGRect] = [:]
+        for workspace in display.workspaces {
+            for column in workspace.columns {
+                frames[column.window] = column.window.frame ?? placed[column.window] ?? parked[column.window]
+            }
+        }
+        return Overview(
+            displayID: display.id,
+            displayFrame: display.frame,
+            viewport: viewport,
+            gap: gap,
+            lanes: display.workspaces.map { workspace in
+                Overview.Lane(
+                    windows: workspace.columns.map(\.window),
+                    widths: workspace.columns.map { pixelWidth($0.width, viewport) },
+                    scroll: workspace.scroll
+                )
+            },
+            activeIndex: display.activeIndex,
+            frames: frames,
+            pinned: Set(frames.keys.filter { appRank(of: $0) != nil })
+        )
+    }
+
+    // A target one past the last workspace adds a workspace, up to the limit.
+    func moveFromOverview(_ window: AXWindow, toWorkspace target: Int, at index: Int) {
+        guard isRunning, let (display, source) = location(of: window), displays.contains(where: { $0 === display }),
+              let from = source.columnIndex(of: window) else { return }
+        if target == display.workspaces.count, target < Preferences.maxWorkspaces {
+            display.workspaces.append(Workspace())
+            prefs.workspaceCount = display.workspaces.count
+        }
+        guard display.workspaces.indices.contains(target) else { return }
+        cancelSettle()
+        let destination = display.workspaces[target]
+        let column = source.columns.remove(at: from)
+        destination.columns.insert(column, at: min(max(index, 0), destination.columns.count))
+        applyAppOrder(to: destination)
+        if source !== destination {
+            if source.focused == window {
+                let neighbour = from > 0 ? from - 1 : 0
+                source.focused = source.columns.indices.contains(neighbour) ? source.columns[neighbour].window : source.floating.last
+            }
+            destination.focused = window
+            clampScroll(source, on: display)
+        }
+        clampScroll(destination, on: display)
+        layout(display)
+    }
+
+    func focusFromOverview(_ window: AXWindow) {
+        guard isRunning, let (display, workspace) = location(of: window),
+              let index = display.workspaces.firstIndex(where: { $0 === workspace }) else { return }
+        cancelSettle()
+        if index != display.activeIndex {
+            display.activeIndex = index
+            suppressFollow()
+            layout(display)
+        }
+        focus(window, in: workspace, on: display)
+    }
+
+    func switchFromOverview(toWorkspace index: Int, on displayID: CGDirectDisplayID) {
+        guard isRunning, let display = displays.first(where: { $0.id == displayID }) else { return }
+        switchWorkspace(index + 1, on: display)
+    }
+
     func swipeBegan() {
         guard isRunning else { return }
         cancelSettle()
@@ -748,6 +841,12 @@ final class TilingManager {
         lastSwipeTime = ProcessInfo.processInfo.systemUptime
         swipeDisplay = displayUnderMouse()
         swipeCanRevealDesktop = (swipeDisplay?.active.scroll ?? 1) <= 0.5
+        if let display = swipeDisplay {
+            let scroll = display.active.scroll
+            let range = swipeRange(display.active, on: display)
+            swipeRaw = range.map { unRubberBand(scroll, $0, viewport(of: display).width) } ?? scroll
+            requestProxies(on: display)
+        }
     }
 
     func swipeMoved(by delta: CGFloat) {
@@ -772,7 +871,8 @@ final class TilingManager {
         let viewport = viewport(of: display)
         guard let range = swipeRange(workspace, on: display) else { return }
         let previous = workspace.scroll
-        workspace.scroll = min(max(previous - pendingSwipe * viewport.width * 1.5, range.lowerBound), range.upperBound)
+        swipeRaw -= pendingSwipe * viewport.width * 1.5
+        workspace.scroll = rubberBand(swipeRaw, range, viewport.width)
         pendingSwipe = 0
         let current = workspace.scroll
 
@@ -782,7 +882,8 @@ final class TilingManager {
         lastSwipeTime = now
 
         if current != previous {
-            if current == range.lowerBound || current == range.upperBound {
+            let inside = { (scroll: CGFloat) in scroll > range.lowerBound && scroll < range.upperBound }
+            if inside(previous) && !inside(current) {
                 haptic(.levelChange)
             } else if snapPoints(workspace, on: display).contains(where: { point in
                 (previous - point) * (current - point) < 0 || current == point
@@ -816,6 +917,23 @@ final class TilingManager {
         }
     }
 
+    // Past either end the row keeps following the finger with growing resistance, like an NSScrollView.
+    private func rubberBand(_ raw: CGFloat, _ range: ClosedRange<CGFloat>, _ dimension: CGFloat) -> CGFloat {
+        let edge = min(max(raw, range.lowerBound), range.upperBound)
+        let over = abs(raw - edge)
+        guard over > 0 else { return raw }
+        let damped = over * Self.rubberBandCoefficient * dimension / (over * Self.rubberBandCoefficient + dimension)
+        return raw < edge ? edge - damped : edge + damped
+    }
+
+    private func unRubberBand(_ scroll: CGFloat, _ range: ClosedRange<CGFloat>, _ dimension: CGFloat) -> CGFloat {
+        let edge = min(max(scroll, range.lowerBound), range.upperBound)
+        let damped = min(abs(scroll - edge), dimension * 0.99)
+        guard damped > 0 else { return scroll }
+        let over = damped * dimension / (Self.rubberBandCoefficient * (dimension - damped))
+        return scroll < edge ? edge - over : edge + over
+    }
+
     private func desktopScroll(of display: Display) -> CGFloat {
         viewport(of: display).minX - display.frame.maxX
     }
@@ -836,6 +954,9 @@ final class TilingManager {
 
     private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
+    private static let springOmega: CGFloat = 26
+    private static let rubberBandCoefficient: CGFloat = 0.55
+
     // Critically damped spring seeded with the release velocity, capped so it never overshoots the target.
     private func settle(_ display: Display, to target: CGFloat, velocity: CGFloat, completion: @escaping @MainActor () -> Void) {
         cancelSettle()
@@ -846,15 +967,17 @@ final class TilingManager {
             completion()
             return
         }
-        let omega: CGFloat = 26
+        let omega = Self.springOmega
         let limit = omega * abs(offset)
         let initialVelocity = offset > 0 ? min(0, max(velocity, -limit)) : max(0, min(velocity, limit))
         let slope = initialVelocity + omega * offset
         isSettlingSwipe = true
-        animate(display) { t in
-            let displacement = (offset + slope * t) * exp(-omega * t)
+        animate(display) { [weak self] t in
+            let decay = exp(-omega * t)
+            let displacement = (offset + slope * t) * decay
             let done = abs(displacement) < 0.5 || t > 0.8
             workspace.scroll = done ? target : target + displacement
+            self?.settleVelocity = done ? 0 : (initialVelocity - omega * slope * t) * decay
             return done
         } completion: { [weak self] in
             self?.isSettlingSwipe = false
@@ -862,30 +985,40 @@ final class TilingManager {
         }
     }
 
-    // Applies a layout change, then eases every window from where it is on screen to its new place.
+    // Applies a layout change, then springs every window from where it is on screen to its new place.
+    // Each window keeps its current velocity, so a command that interrupts a running animation doesn't stall it.
     private func transition(_ display: Display, _ change: () -> Void) {
         let workspace = display.active
         let before = columnFrames(workspace, on: display)
         change()
         let after = columnFrames(workspace, on: display)
         guard workspace === display.active, after != before else { return }
-        var starts: [AXWindow: CGFloat] = [:]
+        let inherited = isSettlingSwipe ? -settleVelocity : 0
+        var starts: [AXWindow: (offset: CGFloat, velocity: CGFloat)] = [:]
         for (window, frame) in after {
             guard let old = before[window] else { continue }
             let delta = old.minX + (offsets[window] ?? 0) - frame.minX
-            if abs(delta) > 0.5 { starts[window] = delta }
+            if abs(delta) > 0.5 { starts[window] = (delta, (offsetVelocities[window] ?? 0) + inherited) }
         }
         cancelSettle()
-        guard let distance = starts.values.map(abs).max(), !reduceMotion else {
+        guard !starts.isEmpty, !reduceMotion else {
             layout(display)
             return
         }
-        let duration = min(0.38, 0.2 + distance / 8000)
+        let omega = Self.springOmega
         animate(display) { [weak self] t in
-            let progress = min(1, t / duration)
-            let eased = progress < 0.5 ? 4 * pow(progress, 3) : 1 - pow(2 - 2 * progress, 3) / 2
-            self?.offsets = starts.mapValues { $0 * (1 - eased) }
-            return progress >= 1
+            guard let self else { return true }
+            let decay = exp(-omega * t)
+            var settled = true
+            for (window, start) in starts {
+                let slope = start.velocity + omega * start.offset
+                let offset = (start.offset + slope * t) * decay
+                let velocity = (start.velocity - omega * slope * t) * decay
+                self.offsets[window] = offset
+                self.offsetVelocities[window] = velocity
+                settled = settled && abs(offset) < 0.5 && abs(velocity) < 30
+            }
+            return settled || t > 0.8
         } completion: { [weak self] in
             guard let self else { return }
             self.offsets = [:]
@@ -910,27 +1043,43 @@ final class TilingManager {
         step: @escaping @MainActor (CGFloat) -> Bool,
         completion: @escaping @MainActor () -> Void
     ) {
+        requestProxies(on: display)
         let began = ProcessInfo.processInfo.systemUptime
-        let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.isRunning else { return }
-                let done = step(CGFloat(ProcessInfo.processInfo.systemUptime - began))
-                self.layout(display, sliding: true)
-                if done {
-                    self.cancelSettle()
-                    completion()
-                }
+        let screen = NSScreen.screens.first { $0.displayID == display.id }
+        settleClock = FrameClock(screen: screen) { [weak self] in
+            guard let self, self.isRunning else { return }
+            let done = step(CGFloat(ProcessInfo.processInfo.systemUptime - began))
+            self.layout(display, sliding: true)
+            if done {
+                self.cancelSettle()
+                completion()
             }
         }
-        RunLoop.main.add(timer, forMode: .common)
-        settleTimer = timer
     }
 
     private func cancelSettle() {
-        settleTimer?.invalidate()
-        settleTimer = nil
+        settleClock?.invalidate()
+        settleClock = nil
         isSettlingSwipe = false
+        settleVelocity = 0
         offsets = [:]
+        offsetVelocities = [:]
+    }
+
+    private func requestProxies(on display: Display) {
+        guard WindowProxies.isAvailable else { return }
+        let jobs = display.active.columns.compactMap { column -> (window: AXWindow, expected: CGRect)? in
+            let window = column.window
+            guard mover.isSlow(window.pid), !proxies.isShowing(window), let frame = placed[window] ?? parked[window] else { return nil }
+            return (window, frame)
+        }
+        proxies.capture(jobs) { [weak self] window in
+            guard let self, self.isRunning else { return false }
+            return (self.settleClock != nil || self.swipeDisplay === display) && display.active.columnIndex(of: window) != nil
+        } onShown: { [weak self] window in
+            guard let self, let size = (self.placed[window] ?? self.parked[window])?.size else { return }
+            self.park(window, on: display, side: .right, size: size, sliding: true)
+        }
     }
 
     private func focusVisibleColumn(in workspace: Workspace, on display: Display) {
@@ -1043,6 +1192,10 @@ final class TilingManager {
             let side: ParkSide = x + width <= display.frame.minX ? .left : .right
             let frame = CGRect(x: x, y: viewport.minY, width: width, height: viewport.height)
             let window = column.window
+            if sliding, proxies.isShowing(window) || mover.isSlow(window.pid) {
+                proxies.move(window, to: frame, displayID: display.id, displayFrame: display.frame)
+                if proxies.isShowing(window) { continue }
+            }
             if visible && sliding {
                 slide(window, to: frame, in: column, viewport)
             } else if visible {
@@ -1062,6 +1215,7 @@ final class TilingManager {
         if widthChanged && pass == 0 {
             layout(display, pass: 1)
         }
+        if !sliding { proxies.releaseAll(on: display.id) }
     }
 
     @discardableResult
@@ -1070,11 +1224,31 @@ final class TilingManager {
         parked.removeValue(forKey: window)
         placed[window] = frame
         let current = window.frame
-        guard window.setFrame(frame, current: current), let column,
-              let actual = window.size, let before = current?.size,
-              actual.width > frame.width + 2, abs(actual.width - before.width) > 1 else { return false }
+        guard window.setFrame(frame, current: current), let column, let actual = window.size else { return false }
+        if actual.width < frame.width - 2 {
+            narrowToFit(window, expected: frame.width)
+            return false
+        }
+        guard let before = current?.size, actual.width > frame.width + 2, abs(actual.width - before.width) > 1 else { return false }
         column.width = max(column.width, fraction(forWidth: actual.width, viewport))
         return true
+    }
+
+    // Windows with a maximum width (System Settings) leave a hole in their column. Once the size has settled,
+    // the column narrows to the window so the next one moves up; the delay skips apps that resize late.
+    private func narrowToFit(_ window: AXWindow, expected: CGFloat) {
+        after(0.3) { [weak self] in
+            guard let self, self.isRunning, let (display, workspace) = self.location(of: window),
+                  let column = workspace.columns.first(where: { $0.window == window }),
+                  let placed = self.placed[window], abs(placed.width - expected) < 1,
+                  let actual = window.size, actual.width < expected - 2 else { return }
+            let width = self.fraction(forWidth: actual.width, self.viewport(of: display))
+            guard workspace === display.active else {
+                column.width = width
+                return
+            }
+            self.transition(display) { column.width = width }
+        }
     }
 
     private func slide(_ window: AXWindow, to frame: CGRect, in column: Column, _ viewport: CGRect) {

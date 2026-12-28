@@ -4,11 +4,14 @@ import Foundation
 // Moves run on a per-app queue so one slow app can't stall the main thread or other windows.
 nonisolated final class WindowMover: @unchecked Sendable {
     static let shared = WindowMover()
+    // Above this per-move cost an app visibly trails the layout; one frame at 120 Hz is about 8 ms.
+    static let slowMove: Double = 0.012
 
     private let lock = NSLock()
     private var queues: [pid_t: DispatchQueue] = [:]
     private var pending: [AXWindow: CGPoint] = [:]
     private var suspended: Set<pid_t> = []
+    private var latency: [pid_t: Double] = [:]
 
     func move(_ window: AXWindow, to origin: CGPoint) {
         lock.lock()
@@ -22,8 +25,22 @@ nonisolated final class WindowMover: @unchecked Sendable {
             lock.unlock()
             guard let latest else { return }
             suspendEnhancedUI(window.pid)
+            let began = DispatchTime.now().uptimeNanoseconds
             AX.setPoint(window.element, latest)
+            recordLatency(window.pid, Double(DispatchTime.now().uptimeNanoseconds - began) / 1e9)
         }
+    }
+
+    func isSlow(_ pid: pid_t) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return (latency[pid] ?? 0) > Self.slowMove
+    }
+
+    private func recordLatency(_ pid: pid_t, _ seconds: Double) {
+        lock.lock()
+        latency[pid] = latency[pid].map { $0 * 0.7 + seconds * 0.3 } ?? seconds
+        lock.unlock()
     }
 
     func drain(_ window: AXWindow) {
@@ -54,6 +71,7 @@ nonisolated final class WindowMover: @unchecked Sendable {
         lock.lock()
         queues.removeValue(forKey: pid)
         suspended.remove(pid)
+        latency.removeValue(forKey: pid)
         lock.unlock()
     }
 

@@ -4,10 +4,15 @@ import CoreGraphics
 final class SwipeMonitor {
     private static let gestureEventType: UInt32 = 29
 
+    enum Vertical { case up, down }
+
     var fingers = 4
+    var horizontal = true
+    var vertical = true
     var onBegan: () -> Void = {}
     var onMoved: (CGFloat) -> Void = { _ in }
     var onEnded: () -> Void = {}
+    var onVertical: (Vertical) -> Void = { _ in }
 
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
@@ -87,6 +92,9 @@ final class SwipeMonitor {
             travelX += dx
             travelY += dy
             if abs(travelY) > 0.03, abs(travelY) > abs(travelX) {
+                state = .ignoring
+                if vertical { onVertical(travelY < 0 ? .down : .up) }
+            } else if abs(travelX) > 0.015, !horizontal {
                 state = .ignoring
             } else if abs(travelX) > 0.015 {
                 state = .swiping
